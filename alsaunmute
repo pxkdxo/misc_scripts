@@ -1,10 +1,12 @@
 #!/usr/bin/env sh
+# Initialize ALSA sound devices using the configured init files.
 
-# A simple script to initialize ALSA sound devices.
-#
-# see alsactl_init(7)
+if ! command -v alsactl >/dev/null 2>&1; then
+  printf '%s: alsactl is required (ALSA utilities)\n' "${0##*/}" >&2
+  exit 127
+fi
 
 exec alsactl \
-  --env ALSA_CONFIG_PATH="${ALSA_CONFIG_PATH:-/etc/alsa/alsactl.conf}"  \
-  --initfile="${ALSACTL_INITFILE:-/usr/share/alsa/init/00main}"         \
-  init
+  --env ALSA_CONFIG_PATH="${ALSA_CONFIG_PATH:-/etc/alsa/alsactl.conf}" \
+  --initfile="${ALSACTL_INITFILE:-/usr/share/alsa/init/00main}" \
+  init "$@"

@@ -1,142 +1,66 @@
 #!/usr/bin/env bash
-#
-# Play a slideshow with ASCII art
+# Play a slideshow of images in the terminal.
 
-
-if [[ -v DEBUG ]]
-then
+if [[ -n ${DEBUG+x} ]]; then
   set "-${DEBUGOPTS:-xv}"
 fi
 
-NAME="${BASH_SOURCE[0]##*/}"
-HELP="${NAME} [-h] [image|directory] ..."
-
-checkdeps()
-{
-  if ! command -v catimg 1> /dev/null
-  then
-    printf '%s: %s: command not found\n' "$_" 1>&2
-    exit 127
-  fi
+usage() {
+  printf 'usage: %s [-h] [-d seconds] [image|directory ...]\n' "${0##*/}"
 }
 
-parseopts()
-{
-  local option
+delay=7
+while getopts ':hd:' opt; do
+  case $opt in
+    h) usage; exit 0 ;;
+    d) delay=$OPTARG ;;
+    *) usage >&2; exit 2 ;;
+  esac
+done
+shift "$((OPTIND - 1))"
+if ! [[ $delay =~ ^[0-9]+(\.[0-9]+)?$ ]]; then
+  usage >&2
+  exit 2
+fi
+if ! command -v catimg >/dev/null; then
+  printf '%s: catimg: command not found\n' "${0##*/}" >&2
+  exit 127
+fi
 
-  while getopts ':h' "option"
-  do
-    case "${option}" in
-      'h')
-        printf '%s: usage: %s\n' "${NAME}" "${HELP}"
-        exit 2
-        ;;
-      '?')
-        printf '%s: -%s: invalid option\n' "${NAME}" "${OPTARG}" 1>&2
-        exit 1
-        ;;
-      ':')
-        printf '%s: -%s: option requires an argument\n' "${NAME}" "${OPTARG}"  1>&2
-        exit 1
-        ;;
-    esac
-  done
-}
-
-confirm()
-{
-  local REPLY=""
-
-  while :
-  do
-    read -r -p "${1:-Confirm? }${2:-[Y/n] }" REPLY
-    case "${REPLY^}" in
-      'Y')
-        return 0
-        ;;
-      'N')
-        return 1
-        ;;
-    esac
-  done
-}
-
-trapsigint()
-{
-  trap '
-  trap SIGINT
-  if confirm '\''Are you sure you want to exit? '\'' 1>&2
-  then
-    trap SIGINT
-    echo '\''Exiting...'\''
-    exit 130
-  fi
-  trapsigint
-  ' SIGINT
-}
-
-sleep()
-{
-  if [[ ${#1} -eq 0 || ${1:-1} != *([[:digit:]])?(.+([[:digit:]])) ]]
-  then
-    printf '%s: %s: invalid argument to %s\n' "${NAME}" "$1" "${FUNCNAME[0]}" 1>&2
-    return 1
-  fi
-  read -r -t "${1:-1}" _
-  return 0
-} 0<> <(:)
-
-expandto()
-{
-  local -n aref
-
-  if ! aref="$1" && [[ -v 'aref[@]' ]]
-  then
-    printf '%s: %s: invalid argument to %s\n' "${NAME}" "$1" "${FUNCNAME[0]}" 1>&2
-    return 1
-  fi
-  shift
-  while (( $# ))
-  do
-    if [[ -d $1 ]]
-    then
-      shopt -s nullglob
-      expandto "${!aref}" "$1"/*
-      shopt -u nullglob
+files=()
+shopt -s nullglob
+collect() {
+  local item
+  for item in "$@"; do
+    if [[ -d $item && ! -L $item ]]; then
+      collect "$item"/*
+    elif [[ -f $item ]]; then
+      files+=("$item")
     else
-      aref+=( "$1" )
+      printf '%s: skipping %s\n' "${0##*/}" "$item" >&2
     fi
-    shift
-  done
-  return 0
-}
-
-play()
-{
-  local i=0
-
-  while :
-  do
-    catimg -w "${!i}"
-    sleep 7
-    (( ++i % $# ))
   done
 }
+if (( $# == 0 )); then
+  set -- .
+fi
+collect "$@"
+if (( ${#files[@]} == 0 )); then
+  printf '%s: no images found\n' "${0##*/}" >&2
+  exit 1
+fi
 
-main()
-{
-  OPTIND=1
-  OPTARG=''
-  
-  local -a files=( )
-
-  checkdeps
-  parseopts "$@"
-  shift "$((OPTIND - 1))"
-  expandto 'files' "${@:-.}"
-  play "${files[@]}"
-}
-
-trapsigint
-
-main "$@"
+trap 'exit 130' INT
+trap 'exit 143' TERM
+while :; do
+  played=false
+  for file in "${files[@]}"; do
+    # Keep paths beginning with a dash from being interpreted as options.
+    [[ $file == -* ]] && file="./$file"
+    if catimg "$file"; then
+      played=true
+      sleep "$delay" || exit
+    fi
+  done
+  $played || exit 1
+done

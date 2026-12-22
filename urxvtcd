@@ -1,7 +1,9 @@
 #!/usr/bin/env sh
 
-urxvtc "$@" || if  test "$?" -eq 2
-then
-  urxvtd -q -f
+urxvtc "$@"
+status=$?
+if test "$status" -eq 2; then
+  urxvtd -q -f || exit $?
   exec urxvtc "$@"
 fi
+exit "$status"

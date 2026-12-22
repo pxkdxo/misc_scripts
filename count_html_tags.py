@@ -1,71 +1,51 @@
 #!/usr/bin/env python3
-"""
-Count closed HTML tags
-"""
+"""Count closing and self-closing HTML tags."""
 import argparse
 import html.parser
-import os
-import re
 import sys
 
 
 class HTMLTagCounter(html.parser.HTMLParser):
-    """
-    Parse HTML and count the resulting tags
-    """
-    def __init__(self, *args, **kwargs):
-        """
-        Initialize a new parser instance
-        """
-        super().__init__(*args, **kwargs)
-        self.n_tags = 0
-
     def handle_endtag(self, tag):
-        """
-        Increment tag count upon encountering a closing tag
-        """
         self.n_tags += 1
 
     def reset(self):
-        """
-        Reset tag count to zero
-        """
         super().reset()
         self.n_tags = 0
 
 
 def main():
-    """
-    Parse arguments, read input and count HTML tags
-    """
-    parser = argparse.ArgumentParser(prog=os.path.basename(sys.argv[0]))
-    parser.add_argument('files', nargs='*', default='-')
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('files', nargs='*', default=['-'],
+                        help="HTML files (default: standard input)")
+    parser.add_argument('-e', '--encoding', default='utf-8',
+                        help='input file encoding (default: UTF-8)')
     args = parser.parse_args()
-    counter = HTMLTagCounter()
+    results = []
     exitval = 0
-    maxtags = 0
-    results = {}
-    for arg in args.files or '-':
+    for filename in args.files:
+        counter = HTMLTagCounter()
         try:
-            if arg == '-':
+            if filename == '-':
                 counter.feed(sys.stdin.read())
             else:
-                with open(arg, 'r') as istream:
-                    counter.feed(istream.read())
-        except (FileNotFoundError, IsADirectoryError, PermissionError) as exc:
-            print(': '.join((sys.argv[0], arg, exc.strerror)), file=sys.stderr)
-            results[arg] = 0
+                with open(filename, encoding=args.encoding) as stream:
+                    for chunk in iter(lambda: stream.read(65536), ''):
+                        counter.feed(chunk)
+            counter.close()
+        except (OSError, UnicodeError, LookupError) as exc:
+            print(f'{parser.prog}: {filename}: {exc}', file=sys.stderr)
+            results.append((filename, 0))
             exitval = 1
         else:
-            maxtags = max((counter.n_tags, maxtags))
-            results[arg] = counter.n_tags
-            counter.reset()
-    if len(results) > 1:
-        numsfmt = '{{:{}d}}'.format(len(str(maxtags)))
-        for arg in args.files:
-            print(numsfmt.format(results[arg]), arg)
-    else:
-        print(maxtags)
+            results.append((filename, counter.n_tags))
+
+    width = max(len(str(count)) for _, count in results)
+    for filename, count in results:
+        if len(results) == 1:
+            print(count)
+        else:
+            print(f'{count:{width}d} {filename}')
     return exitval
 
 

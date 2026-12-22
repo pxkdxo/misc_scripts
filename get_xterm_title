@@ -1,37 +1,36 @@
 #!/usr/bin/env sh
-#
-# Print the contents of the xterm title bar - see xterm(1)
-#
-# This script may either be executed directly or sourced in the environment
-# of an executing shell. If sourced, the function 'get_xterm_title' will be
-# defined and executed in the environment of the sourcing shell.
+# Print the title reported by an xterm. May also be sourced.
 
-get_xterm_title()
-{
-    if test -z "${DISPLAY}"
-    then
-        printf 1>&2 '%s: X is not running\n' "${0##*/}"
-        return 1
-    fi
-    if test "${TERM%%-*}" != 'xterm'
-    then
-        printf 1>&2 '%s: this is not an xterm\n' "${0##*/}"
-        return 1
-    fi
-    (
-    set -o errexit
-    restore="$(stty -g)"
-    trap '
-    stty "${restore}"
-    if test -n "${title-}"
-    then
-        title="${title#???}"
-        printf "%s\n" "${title%??}"
-        exit 0
-    fi' EXIT
-    stty raw -echo min 0 time "$(( $((TMOUT)) ? TMOUT : 1 ))"
-    printf '%b' '\e[21t\c' 1> /dev/tty && IFS='' read -r title
-    ) 0< /dev/tty
-}
+get_xterm_title() (
+  if test -z "${DISPLAY:-}"; then
+    printf '%s\n' 'get_xterm_title: X is not running' >&2
+    return 1
+  fi
+  case "${TERM:-}" in
+    xterm|xterm-*) ;;
+    *) printf '%s\n' 'get_xterm_title: this is not an xterm' >&2; return 1 ;;
+  esac
+  if ! exec 3<> /dev/tty; then
+    return 1
+  fi
+  restore=$(stty -g <&3) || return
+  trap 'stty "$restore" <&3' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  trap 'exit 129' HUP
+  # The response has no newline; read exits when stty's timer expires.
+  stty raw -echo min 0 time 10 <&3 || return
+  printf '\033[21t' >&3 || return
+  IFS= read -r title <&3 || :
+  prefix=$(printf '\033]l')
+  suffix=$(printf '\033\\')
+  bell=$(printf '\007')
+  case "$title" in
+    "$prefix"*"$suffix") title=${title#"$prefix"}; title=${title%"$suffix"} ;;
+    "$prefix"*"$bell") title=${title#"$prefix"}; title=${title%"$bell"} ;;
+    *) printf '%s\n' 'get_xterm_title: no valid title response' >&2; return 1 ;;
+  esac
+  printf '%s\n' "$title"
+)
 
 get_xterm_title "$@"

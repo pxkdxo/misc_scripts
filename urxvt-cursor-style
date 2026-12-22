@@ -25,9 +25,9 @@ def parseargs():
     Parse command arguments
     """
     parser = ArgumentParser(prog=basename(argv[0]), prefix_chars='-+')
-    parser.add_argument('-b', '--blink', action='store_false', default=False,
+    parser.add_argument('-b', '--blink', action='store_true', default=True,
                         help='enable blinking cursor (default)')
-    parser.add_argument('+b', '--no-blink', action='store_true', default=False,
+    parser.add_argument('+b', '--no-blink', action='store_false',
                         dest='blink',
                         help='disable blinking cursor')
     parser.add_argument('style', choices=STYLES.keys(),
@@ -40,7 +40,7 @@ def main():
     Run the program
     """
     args = parseargs()
-    print(f'\x1b[{STYLES[args.style]+int(args.blink)+1} q', end='')
+    print(f'\x1b[{STYLES[args.style] + (1 if args.blink else 2)} q', end='')
 
 
 if __name__ == '__main__':

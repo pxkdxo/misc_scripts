@@ -1,375 +1,439 @@
-#! /usr/bin/env bash
+#!/usr/bin/env sh
+# Play a crossword tile game with a plain-text dictionary.
 
-## A Game of Scrabble
-##
-## Scrabble uses 102 tiles totaling 187 points in the following distribution:
-##
-## 0  points : _ x2
-## 1  points : E x12, A x9, I x9, O x8, N x6, R x6, T x6, L x4, S x4, U x4
-## 2  points : D x4, G x3
-## 3  points : B x2, C x2, M x2, P x2
-## 4  points : F x2, H x2, V x2, W x2, Y x2
-## 5  points : K x1
-## 8  points : J x1, X x1
-## 10 points: Q x1, Z x1
+LC_ALL=C
+export LC_ALL
 
+usage() {
+  printf 'usage: %s [-d dictionary] [players]\n' "${0##*/}"
+  printf '%s\n' 'Pass 1 for solo practice or 2–4 for multiplayer.'
+}
 
-## Enable debugging output
-if [[ -n ${DEBUG} ]]; then
-  set -"${DEBUGOPTS:-xv}"
+help() {
+  cat <<'EOF'
+play WORD X Y H|V   play left to right or top to bottom
+                    use ? before a letter to play a blank (e.g. C?AT)
+exchange TILES      draw replacements for tiles; use _ for a blank
+pass                finish the turn without playing
+board               show the board and current rack
+help                show these commands
+quit                end the game
+
+The opening word must cover the center (8,8). Later plays must connect
+to tiles on the board. All words formed by a play must be in the dictionary.
+Lowercase letters on the board represent blanks. DL, TL, DW, and TW mark
+double and triple letter and word squares.
+EOF
+}
+
+dictionary=/usr/share/dict/words
+while getopts ':d:h' option; do
+  case $option in
+    d) dictionary=$OPTARG ;;
+    h) usage; help; exit 0 ;;
+    *) usage >&2; exit 2 ;;
+  esac
+done
+shift "$((OPTIND - 1))"
+if [ "$#" -gt 1 ]; then
+  usage >&2
+  exit 2
+fi
+player_count=${1:-${player_count:-1}}
+case $player_count in
+  [1-4]) ;;
+  *) usage >&2; exit 2 ;;
+esac
+if [ ! -f "$dictionary" ] || [ ! -r "$dictionary" ] || [ ! -s "$dictionary" ]; then
+  printf '%s: provide a readable word list with -d: %s\n' "${0##*/}" "$dictionary" >&2
+  exit 1
 fi
 
+premiums=\
+'T..d...T...d..T'\
+'.D...l...l...D.'\
+'..D...d.d...D..'\
+'d..D...d...D..d'\
+'....D.....D....'\
+'.l...l...l...l.'\
+'..d...d.d...d..'\
+'T..d...D...d..T'\
+'..d...d.d...d..'\
+'.l...l...l...l.'\
+'....D.....D....'\
+'d..D...d...D..d'\
+'..D...d.d...D..'\
+'.D...l...l...D.'\
+'T..d...T...d..T'
+board_mask=$(printf '%225s' '' | tr ' ' '?')
+board=$(printf '%225s' '' | tr ' ' '.')
+bag=AAAAAAAAABBCCDDDDEEEEEEEEEEEEFFGGGHHIIIIIIIIIJKLLLLMMNNNNNNOOOOOOOOPPQRRRRRRSSSSTTTTTTUUUUVVWWXYYZ__
+rack_size=7
 
-
-## Creates work directory and sets trap to delete it upon exit
-setup_workdir() {
-
-  ## Directory for temporary files
-  declare -g workdir=''
-
-  ## Set a trap to clean up on exit
-  trap '[[ -d ${workdir} ]] && rm -rf "${workdir}"' EXIT
-
-  ## Create directory for temporary files
-  workdir="$(mktemp -d --tmpdir "${0##*/}-$$-XXXXXX")"
-
+shuffle() {
+  printf '%s\n' "$1" | awk '{
+    srand()
+    for (i = 1; i <= length($0); i++) tiles[i] = substr($0, i, 1)
+    for (i = length($0); i > 0; i--) {
+      j = int(rand() * i) + 1
+      printf "%s", tiles[j]
+      tiles[j] = tiles[i]
+    }
+    printf "\n"
+  }'
 }
 
+points_for() {
+  case $1 in
+    [AEILNORSTU]) points=1 ;;
+    [DG]) points=2 ;;
+    [BCMP]) points=3 ;;
+    [FHVWY]) points=4 ;;
+    K) points=5 ;;
+    [JX]) points=8 ;;
+    [QZ]) points=10 ;;
+    *) points=0 ;;
+  esac
+}
 
-
-## Sets up the environment
-init_env() {
-
-  ## Make options local to function
-  local -
-
-  ## Expand braces and exit on error
-  set -o braceexpand -o errexit
-
-  
-  ## -- Tiles
-
-  ## Letters mapped to tile count
-  declare -Aig tile_counts=(
-    [A]=9 [B]=2 [C]=2 [D]=4 [E]=12 [F]=2 [G]=3 [H]=2 [I]=9
-    [J]=1 [K]=1 [L]=4 [M]=2 [N]=6  [O]=8 [P]=2 [Q]=1 [R]=6
-    [S]=4 [T]=6 [U]=4 [V]=2 [W]=2  [X]=1 [Y]=2 [Z]=1 [_]=2
-  )
-
-  ## Letters mapped to points
-  declare -Aig tile_points=(
-    [A]=1 [B]=3 [C]=3 [D]=2 [E]=1 [F]=4 [G]=2 [H]=4  [I]=1
-    [J]=8 [K]=5 [L]=1 [M]=3 [N]=1 [O]=1 [P]=3 [Q]=10 [R]=1
-    [S]=1 [T]=1 [U]=1 [V]=4 [W]=4 [X]=8 [Y]=4 [Z]=10 [_]=0
-  )
-
-  ## List of remaining tiles
-  declare -ag  tiles=( {A..Z} _ )
-
-  ## Map of tile indices
-  declare -Aig tile_map=( )
-
-  local -i i=0
-  for (( i = 0; i < ${#tiles[@]}; ++i )); do
-    tile_map[${tiles[i]}]=${i}
+draw_tiles() {
+  while [ "${#rack}" -lt "$rack_size" ] && [ -n "$bag" ]; do
+    after_draw=${bag#?}
+    rack=$rack${bag%"$after_draw"}
+    bag=$after_draw
   done
-
-
-  ## -- Board
-
-  ## Square board dimensions {board_dim}x{board_dim}
-  declare -ig board_dim=15
-
-  ## Board represented as array of arrays
-  declare -ag board=( board_row{0..14}\[@] )
-  declare -ag board_points=( board_points_row{0..14}\[@] )
-  declare -ag board_row{0..14}='( )'
-
-  ## Fill board with spaces
-  declare -ag board_row0=(  3 . . 2 . . . 3 . . . 2 . . 3 )
-  declare -ag board_row1=(  . 2 . . . 3 . . . 3 . . . 2 . )
-  declare -ag board_row2=(  . . 2 . . . 2 . 2 . . . 2 . . )
-  declare -ag board_row3=(  2 . . 2 . . . 2 . . . 2 . . 2 )
-  declare -ag board_row4=(  . . . . 2 . . . . . 2 . . . . )
-  declare -ag board_row5=(  . 3 . . . 3 . . . 3 . . . 3 . )
-  declare -ag board_row6=(  . . 2 . . . 2 . 2 . . . 2 . . )
-  declare -ag board_row7=(  3 . . 2 . . . 2 . . . 2 . . 3 )
-  declare -ag board_row8=(  . . 2 . . . 2 . 2 . . . 2 . . )
-  declare -ag board_row9=(  . 3 . . . 3 . . . 3 . . . 3 . )
-  declare -ag board_row10=( . . . . 2 . . . . . 2 . . . . )
-  declare -ag board_row11=( 2 . . 2 . . . 2 . . . 2 . . 2 )
-  declare -ag board_row12=( . . 2 . . . 2 . 2 . . . 2 . . )
-  declare -ag board_row13=( . 2 . . . 3 . . . 3 . . . 2 . )
-  declare -ag board_row14=( 3 . . 2 . . . 3 . . . 2 . . 3 )
-
-  declare -aig board_points_row0=(  3 1 1 2 1 1 1 3 1 1 1 2 1 1 3 )
-  declare -aig board_points_row1=(  1 2 1 1 1 3 1 1 1 3 1 1 1 2 1 )
-  declare -aig board_points_row2=(  1 1 2 1 1 1 2 1 2 1 1 1 2 1 1 )
-  declare -aig board_points_row3=(  2 1 1 2 1 1 1 2 1 1 1 2 1 1 2 )
-  declare -aig board_points_row4=(  1 1 1 1 2 1 1 1 1 1 2 1 1 1 1 )
-  declare -aig board_points_row5=(  1 3 1 1 1 3 1 1 1 3 1 1 1 3 1 )
-  declare -aig board_points_row6=(  1 1 2 1 1 1 2 1 2 1 1 1 2 1 1 )
-  declare -aig board_points_row7=(  3 1 1 2 1 1 1 2 1 1 1 2 1 1 3 )
-  declare -aig board_points_row8=(  1 1 2 1 1 1 2 1 2 1 1 1 2 1 1 )
-  declare -aig board_points_row9=(  1 3 1 1 1 3 1 1 1 3 1 1 1 3 1 )
-  declare -aig board_points_row10=( 1 1 1 1 2 1 1 1 1 1 2 1 1 1 1 )
-  declare -aig board_points_row11=( 2 1 1 2 1 1 1 2 1 1 1 2 1 1 2 )
-  declare -aig board_points_row12=( 1 1 2 1 1 1 2 1 2 1 1 1 2 1 1 )
-  declare -aig board_points_row13=( 1 2 1 1 1 3 1 1 1 3 1 1 1 2 1 )
-  declare -aig board_points_row14=( 3 1 1 2 1 1 1 3 1 1 1 2 1 1 3 )
-
-
-
-  ## -- Players
-
-  ## Number of players
-  declare -ig player_count=player_count
-
-  ## Default to 1 player
-  (( player_count <= 0 )) && player_count=1
-
-  ## Player hand data
-  eval "declare -ag  player{0..$((player_count - 1))}_hand='( )'"
-  eval "declare -Ag  player{0..$((player_count - 1))}_hand_map='( )'"
-  eval "declare -Aig player{0..$((player_count - 1))}_tile_counts='( )'"
-
-  ## Player points
-  eval "declare -ig player{0..$((player_count - 1))}_score=0"
-
 }
 
+discard_tile() {
+  case $1 in
+    *"$2"*) remaining_rack=${1%%"$2"*}${1#*"$2"} ;;
+    *) return 1 ;;
+  esac
+}
 
+on_board() {
+  [ "$1" -ge 1 ] && [ "$1" -le 15 ] && [ "$2" -ge 1 ] && [ "$2" -le 15 ]
+}
 
+square_at() {
+  square_mask=$(printf '%.*s' "$((($3 - 1) * 15 + $2 - 1))" "$board_mask")
+  # The mask matches one character for each preceding square.
+  # shellcheck disable=SC2295
+  square_tail=${1#$square_mask}
+  square=${square_tail%"${square_tail#?}"}
+}
 
-## Prints the board
-print_board() {
-
-  local -i i=0
-  local coord_fmt="%${#board_dim}d"
-
-  ## Print horizontal coordinates
-  if tput rep 1> /dev/null 2>&1; then
-    tput rep 32 "$((${#board_dim} + 1))"
-  else
-    for (( i = 0; i <= ${#board_dim}; ++i )); do
-      printf ' '
+show_turn() {
+  printf '   '
+  display_col=1
+  while [ "$display_col" -le 15 ]; do
+    printf '%3d' "$display_col"
+    display_col=$((display_col + 1))
+  done
+  printf '\n'
+  display_board=$board
+  display_premiums=$premiums
+  display_row=1
+  while [ "$display_row" -le 15 ]; do
+    printf '%2d ' "$display_row"
+    display_col=1
+    while [ "$display_col" -le 15 ]; do
+      next_display=${display_board#?}
+      next_premiums=${display_premiums#?}
+      label=${display_board%"$next_display"}
+      if [ "$label" = . ]; then
+        case ${display_premiums%"$next_premiums"} in
+          d) label=DL ;; l) label=TL ;; D) label=DW ;; T) label=TW ;;
+        esac
+      fi
+      printf '%3s' "$label"
+      display_board=$next_display
+      display_premiums=$next_premiums
+      display_col=$((display_col + 1))
     done
-  fi
-  eval "echo {1..$((board_dim))}"
-
-  ## Print board and vertical coordinates
-  for (( i = 0; i < board_dim; ++i )); do
-    printf "${coord_fmt} " "$((i + 1))" 
-    echo "${!board[i]}"
+    printf '\n'
+    display_row=$((display_row + 1))
   done
-
+  printf 'Player %s, Score %s, Rack %s, Bag %s\n' "$player" "$score" "$rack" "${#bag}"
 }
 
-
-
-
-## Prints a players hand
-print_hand() {
-
-  local -n hand="player${1:-0}_hand"
-  local -a hand_points=( )
-
-  echo "${hand[@]}"
-
-  for tile in "${hand[@]}"; do
-    hand_points+=( "${tile_points[${tile}]}" )
+score_word() {
+  line_x=$1 line_y=$2
+  while on_board "$((line_x - $3))" "$((line_y - $4))"; do
+    square_at "$move_board" "$((line_x - $3))" "$((line_y - $4))"
+    [ "$square" != . ] || break
+    line_x=$((line_x - $3))
+    line_y=$((line_y - $4))
   done
 
-  echo "${hand_points[@]}"
-
-}
-
-
-
-
-## Draws a tile into player's hand
-draw_tile() {
-
-  local tile=''
-  local -n hand="player${1:-0}_hand"
-  local -n hand_map="player${1:-0}_hand_map"
-
-  ## Try random tile until pulled tile exists
-  while tile="${tiles[RANDOM % ${#tiles[@]}]}"
-    ! (( tile_counts[${tile}] ))
-  do
-    :
-  done
-
-  ## Add tile to player's hand
-  hand+=( "${tile}" )
-
-  ## Add tile to player's hand map
-  hand_map[${tile}]+=":$((${#hand[@]} - 1))"
-
-  ## Increment player's tile counter
-  (( ++player"${1:-0}"_tile_counts[${tile}] ))
-
-  ## Decrement the tile counter
-  (( ! --tile_counts[${tile}] ))
-
-  return 0
-}
-
-
-
-
-## Gets letter to play from player
-get_tile() {
-
-  local -n player_tile_counts="player${1:-0}_tile_counts"
-
-  while read -r -p '>> Tile: ' tile && tile="${tile^}"
-    (( ${#tile} != 1  || player_tile_counts[${tile}] == 0 ))
-  do
-    if (( ${#tile} != 1 )); then
-      printf "*> Please enter a single letter\n"
+  line_word=
+  line_points=0
+  line_multiplier=1
+  while on_board "$line_x" "$line_y"; do
+    square_at "$move_board" "$line_x" "$line_y"
+    [ "$square" != . ] || break
+    line_word=$line_word$square
+    points_for "$square"
+    # shellcheck disable=SC2295
+    old_tail=${board#$square_mask}
+    if [ "${old_tail%"${old_tail#?}"}" = . ]; then
+      # shellcheck disable=SC2295
+      premium_tail=${premiums#$square_mask}
+      case ${premium_tail%"${premium_tail#?}"} in
+        d) points=$((points * 2)) ;;
+        l) points=$((points * 3)) ;;
+        D) line_multiplier=$((line_multiplier * 2)) ;;
+        T) line_multiplier=$((line_multiplier * 3)) ;;
+      esac
     else
-      printf "*> '%s' not in hand\n" "${tile}"
+      connected=true
     fi
+    line_points=$((line_points + points))
+    line_x=$((line_x + $3))
+    line_y=$((line_y + $4))
   done
 
-}
-
-
-
-
-## Check board position
-check_position() {
-
-  local position_current="board_row$((position[1] - 1))[$((position[0] - 1))]"
-  if [[ ${!position_current} == [A-Z_] ]]; then
+  if [ "${#line_word}" -lt 2 ]; then
+    line_points=0
+    return 0
+  fi
+  if ! grep -F -i -q -x -e "$line_word" < "$dictionary"; then
+    printf 'Word is not in the dictionary: %s\n' "$line_word"
     return 1
   fi
-  return 0
-
+  formed_word=true
+  line_points=$((line_points * line_multiplier))
 }
 
-
-
-
-## Gets the position to play from player
-get_position() {
-
-  while IFS=$', \t\n' read -rp '>> Position (x, y): ' position[0] position[1]
-    [[ ${position[0]} = *[![:digit:]]* || ${position[1]} = *[![:digit:]]* ]] \
-      || (( position[0] < 1 || position[0] > board_dim ||
-            position[1] < 1 || position[1] > board_dim ))
-  do
-    if (( position[0] < 1 || position[0] > board_dim ||
-          position[1] < 1 || position[1] > board_dim ))
-    then
-      printf "*> Enter a position within the bounds of board\n"
+play_word() {
+  move_letters=$(printf '%s' "$1" | tr '[:lower:]' '[:upper:]')
+  move_x=${2#0} move_y=${3#0}
+  case $move_x in [1-9]|1[0-5]) ;; *) printf '%s\n' 'X must be 1–15.'; return 1 ;; esac
+  case $move_y in [1-9]|1[0-5]) ;; *) printf '%s\n' 'Y must be 1–15.'; return 1 ;; esac
+  case $4 in
+    h|H) dx=1 dy=0 ;;
+    v|V) dx=0 dy=1 ;;
+    *) printf '%s\n' 'Direction must be H or V.'; return 1 ;;
+  esac
+  start_x=$move_x start_y=$move_y
+  move_board=$board move_rack=$rack
+  move_tiles=
+  move_count=0
+  while [ -n "$move_letters" ]; do
+    blank=false
+    case $move_letters in
+      \?*) blank=true; move_letters=${move_letters#?} ;;
+    esac
+    next_letters=${move_letters#?}
+    letter=${move_letters%"$next_letters"}
+    case $letter in
+      [A-Z]) ;;
+      *) printf '%s\n' 'Use letters, with ? before a blank.'; return 1 ;;
+    esac
+    if ! on_board "$move_x" "$move_y"; then
+      printf '%s\n' 'The word would run off the board.'
+      return 1
+    fi
+    square_at "$move_board" "$move_x" "$move_y"
+    if [ "$square" = . ]; then
+      tile=$letter
+      if "$blank"; then
+        tile=_
+        letter=$(printf '%s' "$letter" | tr '[:upper:]' '[:lower:]')
+      fi
+      if ! discard_tile "$move_rack" "$tile"; then
+        printf 'Your rack does not contain another %s.\n' "$tile"
+        return 1
+      fi
+      move_rack=$remaining_rack
+      move_board=${move_board%"$square_tail"}$letter${square_tail#?}
+      move_tiles="$move_tiles $move_x,$move_y"
+      move_count=$((move_count + 1))
     else
-      printf "*> Enter position formatted as 'x, y'\n"
+      case $square in
+        [a-z]) square=$(printf '%s' "$square" | tr '[:lower:]' '[:upper:]') ;;
+      esac
+      if "$blank" || [ "$letter" != "$square" ]; then
+        printf 'The square at %s,%s already contains %s.\n' "$move_x" "$move_y" "$square"
+        return 1
+      fi
+    fi
+    move_letters=$next_letters
+    move_x=$((move_x + dx))
+    move_y=$((move_y + dy))
+  done
+
+  if [ "$move_count" -eq 0 ]; then
+    printf '%s\n' 'A play must place at least one tile.'
+    return 1
+  fi
+  if "$opening"; then
+    square_at "$move_board" 8 8
+    if [ "$square" = . ]; then
+      printf '%s\n' 'The opening word must cover the center.'
+      return 1
+    fi
+  fi
+
+  connected=false formed_word=false
+  score_word "$start_x" "$start_y" "$dx" "$dy" || return 1
+  move_points=$line_points
+  for location in $move_tiles; do
+    score_word "${location%,*}" "${location#*,}" "$dy" "$dx" || return 1
+    move_points=$((move_points + line_points))
+  done
+  if ! "$formed_word"; then
+    printf '%s\n' 'A play must form a word of at least two letters.'
+    return 1
+  fi
+  if ! "$opening" && ! "$connected"; then
+    printf '%s\n' 'The play must connect to a tile on the board.'
+    return 1
+  fi
+
+  if [ "$move_count" -eq "$rack_size" ]; then
+    move_points=$((move_points + 50))
+  fi
+  board=$move_board rack=$move_rack opening=false
+  score=$((score + move_points))
+  turn_points=$move_points
+  printf 'Player %s played for %s points (total %s).\n' "$player" "$move_points" "$score"
+  draw_tiles
+}
+
+exchange_tiles() {
+  if [ "${#bag}" -lt "$rack_size" ]; then
+    printf '%s\n' 'At least seven tiles must remain in the bag to exchange.'
+    return 1
+  fi
+  exchange=$(printf '%s' "$1" | tr '[:lower:]' '[:upper:]')
+  case $exchange in
+    ''|*[!A-Z_]*) printf '%s\n' 'Enter the tiles to exchange, using _ for a blank.'; return 1 ;;
+  esac
+  exchange_left=$exchange
+  exchange_rack=$rack
+  while [ -n "$exchange_left" ]; do
+    next_exchange=${exchange_left#?}
+    if ! discard_tile "$exchange_rack" "${exchange_left%"$next_exchange"}"; then
+      printf '%s\n' 'Your rack does not contain those tiles.'
+      return 1
+    fi
+    exchange_rack=$remaining_rack
+    exchange_left=$next_exchange
+  done
+  rack=$exchange_rack
+  draw_tiles
+  bag=$(shuffle "$bag$exchange") || exit 1
+  printf 'Player %s exchanged tiles (%s).\n' "$player" "${#exchange}"
+}
+
+take_turn() {
+  show_turn
+  turn_points=0
+  while :; do
+    printf '> '
+    read -r action word x y direction extra || [ -n "$action" ] || return 1
+    case $action in
+      '') ;;
+      quit) return 1 ;;
+      board) show_turn ;;
+      help) help ;;
+      pass) printf 'Player %s passed.\n' "$player"; return 0 ;;
+      exchange)
+        if [ -n "$x" ]; then
+          printf '%s\n' 'usage: exchange TILES'
+        elif exchange_tiles "$word"; then
+          return 0
+        fi ;;
+      play)
+        if [ -z "$direction" ] || [ -n "$extra" ]; then
+          printf '%s\n' 'usage: play WORD X Y H|V'
+        elif play_word "$word" "$x" "$y" "$direction"; then
+          return 0
+        fi ;;
+      *) printf '%s\n' 'Unknown command. Enter help for commands.' ;;
+    esac
+  done
+}
+
+final_scores() {
+  penalties=0
+  results=
+  for entry in $seats; do
+    final_player=${entry%%:*}
+    rest=${entry#*:}
+    before=${rest%%:*}
+    leftover=${rest#*:}
+    penalty=0
+    while [ -n "$leftover" ]; do
+      next_leftover=${leftover#?}
+      points_for "${leftover%"$next_leftover"}"
+      penalty=$((penalty + points))
+      leftover=$next_leftover
+    done
+    penalties=$((penalties + penalty))
+    results="$results $final_player:$before:$((before - penalty))"
+  done
+
+  winners=
+  for result in $results; do
+    final_player=${result%%:*}
+    rest=${result#*:}
+    before=${rest%%:*}
+    after=${rest#*:}
+    if [ "$final_player" = "$went_out" ]; then
+      after=$((after + penalties))
+    fi
+    printf 'Player %s, final score %s\n' "$final_player" "$after"
+    if [ -z "$winners" ] || [ "$after" -gt "$best" ] ||
+      { [ "$after" -eq "$best" ] && [ "$before" -gt "$best_before" ]; }; then
+      winners=$final_player
+      best=$after best_before=$before
+    elif [ "$after" -eq "$best" ] && [ "$before" -eq "$best_before" ]; then
+      winners="$winners, $final_player"
     fi
   done
-
+  if [ "$player_count" -gt 1 ]; then
+    case $winners in
+      *,*) printf 'Tie: players %s.\n' "$winners" ;;
+      *) printf 'Player %s wins.\n' "$winners" ;;
+    esac
+  fi
 }
 
+bag=$(shuffle "$bag") || exit 1
+seats=
+player=1
+while [ "$player" -le "$player_count" ]; do
+  rack=
+  draw_tiles
+  seats="${seats:+$seats }$player:0:$rack"
+  player=$((player + 1))
+done
 
-
-
-## Plays a tile
-play_tile() {
-
-  local -i i
-  local -n hand="player${1:-0}_hand"
-  local -n hand_map="player${1:-0}_hand_map"
-
-  ## Place the tile
-  declare -g "board_row$((position[1] - 1))[position[0] - 1]=${tile}"
-
-  ## Update the player's score
-  declare -g player"${1:-0}"_score+=$((
-    tile_points[${tile}] * board_points_row$((position[1] - 1))[position[0] - 1]
-  ))
-
-  ## Update the player's hand
-  unset -v hand[${hand_map[${tile}]##*:}]
-  hand=( "${hand[@]}" )
-
-  ## Decrement player's tile counter
-  (( --player${1:-0}_tile_counts[${tile}] ))
-
-  ## Refresh player's hand map
-  hand_map=( )
-  for (( i = 0; i < ${#hand[@]}; ++i )); do
-    hand_map[${hand[i]}]+=":${i}"
-  done
-
-}
-
-
-
-
-## Executes a player's turn
-player_turn() {
-
-  local action=''
-  local tile=''
-  local -ai position=( )
-  local -n hand="player${1:-0}_hand"
-  local -n score="player${1:-0}_score"
-
-  ## Print player's name
-  printf "*> Player %s, Score %d\n" "${1:-0}" "${score}"
-
-  ## Draw a tile
-  while (( ${#hand[@]} < 7 )); do
-    draw_tile "${1:-0}"
-  done
-
-  ## Print player's hand
-  print_hand "${1:-0}"
-
-  ## Get tile and position
-  get_tile "${1:-0}"
-  while get_position "${1:-0}"
-    ! check_position
-  do
-    printf "*> (%d, %d) already occupied\n" "${position[@]}"
-  done
-
-
-  ## Play the tile
-  play_tile "${1:-0}"
-  
-}
-
-
-
-
-## Runs the game
-main() {
-
-  ## Initialize the environment
-  init_env
-
-  ## Main game loop
-  while true; do
-
-    ## Loop for each player
-    for (( player = 0; player < player_count; ++player )); do
-      ## Print the board
-      print_board
-      ## Get the player's move
-      player_turn "${player}"
-    done
-
-  done
-
-}
-
-
-## Start the game
-main
-
-
-## Exit the script
-exit 0
+printf '%s\n' 'Enter help for commands.'
+opening=true
+scoreless=0
+went_out=
+while :; do
+  entry=${seats%% *}
+  seats=${seats#"$entry"}
+  seats=${seats# }
+  player=${entry%%:*}
+  rest=${entry#*:}
+  score=${rest%%:*}
+  rack=${rest#*:}
+  take_turn || exit 0
+  seats="${seats:+$seats }$player:$score:$rack"
+  if [ -z "$rack" ]; then
+    went_out=$player
+    break
+  fi
+  if [ "$turn_points" -eq 0 ]; then
+    scoreless=$((scoreless + 1))
+    [ "$scoreless" -lt 6 ] || break
+  else
+    scoreless=0
+  fi
+done
+final_scores

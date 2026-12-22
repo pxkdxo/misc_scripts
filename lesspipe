@@ -1,131 +1,138 @@
 #!/usr/bin/env python3
+"""Use a custom lessfilter as a less input preprocessor.
+
+Run eval "$(lesspipe)" to configure the shell, or invoke as lessfile for
+temporary-file mode. LESSFILE_NAME can override the temporary-file mode name.
+LESSFILTER defaults to ~/.lessfilter.
 """
-This is an input processor to help ``less'' handle non-text input.
-
-USAGE: ``eval "$(lessfile.py)"''
-   or: ``eval "$(lesspipe.py)"''
-
-Writing lesspipe and lessfile as a single file in to avoid decode stage
-duplication could be a nasty shell script, so I'm writing it in Python.
-
-If ``lessfile'' or ``lesspipe'' is renamed, or if ``lessfilter'' is moved,
-the relevant environment variable(s) must be configured:
-LESSFILE_NAME: The name or path of an executable to use as ``lessfile''
-LESSPIPE_NAME: The name or path of an executable to use as ``lesspipe''
-LESSFILTER: The name or path of a script or file to use as ``lessfilter''
-
-The arguments passed in by ``less'' are as follows:
-argv[0] : the name of the file to pre-process
-argv[1] : the name of the file given for pre-processing
-argv[2] : the name of the file produced by pre-processing
-
-See less(1)
-"""
-
-from os import close, dup, fdopen, getenv, path, remove, umask, write
+import os
+from pathlib import Path
+import re
 from shlex import quote
+import shutil
+import stat
 import subprocess
 import sys
-from tempfile import mkstemp
+import tempfile
 
 
-class PrePostProcessor():
-    """Definition of an input pre-/post-processor for less(1)
-    """
+class PrePostProcessor:
     def __init__(self, cmd):
-        """Initialize pre-/post-processor attributes
-        """
-        self.src = path.abspath(__file__)
-        self.cmd = path.basename(cmd)
-        self.env = {
-            'lessfile': getenv('LESSFILE_NAME', 'lessfile'),
-            'lesspipe': getenv('LESSPIPE_NAME', 'lesspipe'),
-            'lessfilter': getenv('LESSFILTER', path.join(
-                getenv('HOME'), '.lessfilter'
-            ))
-        }
-        self.ofileno = sys.stdout.fileno()
-        self.methods = [self.less_setup, self.less_open, self.less_close]
+        self.src = os.path.abspath(cmd)
+        self.file_mode = Path(cmd).name == os.path.basename(os.getenv('LESSFILE_NAME', 'lessfile'))
+        self.filter = os.getenv('LESSFILTER', str(Path.home() / '.lessfilter'))
+
+    @staticmethod
+    def supports_file_mode():
+        # Older less releases interpolate unquoted filenames into LESSCLOSE
+        # (CVE-2022-48624). Use pipe mode rather than invoke that callback.
+        try:
+            version = subprocess.run(['less', '--version'], capture_output=True,
+                                     text=True, check=True).stdout
+        except (OSError, subprocess.CalledProcessError):
+            return False
+        match = re.match(r'less (\d+)', version)
+        return match is not None and int(match[1]) >= 606
 
     def less_setup(self):
-        """Configure the executing shell to use the pre-/post-processor
-        """
-        if path.basename(getenv('SHELL', 'sh')).endswith('csh'):
-            lessopen = 'setenv LESSOPEN {};'
-            lessclose = 'setenv LESSCLOSE {};'
+        command = quote(self.src)
+        if self.file_mode and self.supports_file_mode():
+            lessopen = f'{command} %s'
+            lessclose = f'{command} %s %s'
+        elif self.file_mode:
+            print('lessfile: using pipe mode because less lacks safe LESSCLOSE support',
+                  file=sys.stderr)
+            lessopen = f'||- {command} --pipe-mode -- %s'
+            lessclose = ''
         else:
-            lessopen = 'export LESSOPEN={};'
-            lessclose = 'export LESSCLOSE={};'
-
-        if self.cmd == self.env['lessfile']:
-            print(lessopen.format(quote(f"{quote(self.src)} %s")))
-            print(lessclose.format(quote(f"{quote(self.src)} %s %s")))
+            lessopen = f'||- {command} %s'
+            lessclose = ''
+        if Path(os.getenv('SHELL', 'sh')).name.endswith('csh'):
+            print(f'setenv LESSOPEN {quote(lessopen)};')
+            print(f'setenv LESSCLOSE {quote(lessclose)};')
         else:
-            print(lessopen.format(quote(f"||- {quote(self.src)} %s")))
-            print(lessclose.format(quote(f"{quote(self.src)} %s %s")))
+            print(f'export LESSOPEN={quote(lessopen)};')
+            print(f'export LESSCLOSE={quote(lessclose)};')
         return 0
+
+    def preprocess(self, ifile, output):
+        # Capture filter output so a partial failure cannot corrupt the fallback.
+        with tempfile.TemporaryFile() as content:
+            if ifile == '-':
+                with tempfile.TemporaryFile() as stdin:
+                    shutil.copyfileobj(sys.stdin.buffer, stdin)
+                    stdin.seek(0)
+                    if not self.run_filter(ifile, content, stdin):
+                        stdin.seek(0)
+                        shutil.copyfileobj(stdin, output)
+                        return
+            elif not self.run_filter(ifile, content, subprocess.DEVNULL):
+                with open(ifile, 'rb') as original:
+                    shutil.copyfileobj(original, output)
+                return
+            content.seek(0)
+            shutil.copyfileobj(content, output)
+
+    def run_filter(self, ifile, output, stdin):
+        try:
+            return subprocess.run([self.filter, ifile], stdin=stdin,
+                                  stdout=output, check=False).returncode == 0
+        except OSError:
+            return False
 
     def less_open(self, ifile):
-        """Process input and direct output appropriately
-        """
-        if self.cmd == self.env['lessfile']:
-            umask(0o77)
-            self.ofileno, ofile = mkstemp(prefix='lessfile-')
+        if not self.file_mode:
+            self.preprocess(ifile, sys.stdout.buffer)
+            sys.stdout.buffer.flush()
+            return 0
+        directory = Path(tempfile.mkdtemp(prefix='misc-lessfile-'))
+        replacement = directory / 'content'
         try:
-            sproc = subprocess.run(
-                [self.env['lessfilter'], ifile],
-                stdout=self.ofileno,
-                check=False)
-        except BrokenPipeError:
-            pass
-        except FileNotFoundError:
-            sproc = None
-        finally:
-            try:
-                try:
-                    if sproc is None or sproc.returncode != 0:
-                        with open(ifile, 'rb') as istream:
-                            write(self.ofileno, istream.read())
-                except FileNotFoundError:
-                    if ifile == '-':
-                        with fdopen(dup(sys.stdin.fileno()), 'rb') as istream:
-                            write(self.ofileno, istream.read())
-                except NameError:
-                    pass
-            except BrokenPipeError:
-                pass
-            if self.cmd == self.env['lessfile']:
-                close(self.ofileno)
-                print(ofile)
+            with replacement.open('xb') as output:
+                os.chmod(replacement, 0o600)
+                self.preprocess(ifile, output)
+            print(replacement)
+        except BaseException:
+            replacement.unlink(missing_ok=True)
+            directory.rmdir()
+            raise
         return 0
 
-    @classmethod
-    def less_close(cls, ifile, tempfile):  # pylint: disable=unused-argument
-        """Remove any files created when invoked as lessopen
-        """
-        try:
-            remove(path.realpath(tempfile))
-        except FileNotFoundError:
-            pass
-        except PermissionError:
+    def less_close(self, ifile, replacement):
+        if not self.file_mode or replacement == '-':
+            return 0
+        file = Path(replacement)
+        directory = file.parent
+        if (file.name != 'content' or directory.parent != Path(tempfile.gettempdir())
+                or not directory.name.startswith('misc-lessfile-')):
             return 1
+        try:
+            info = directory.lstat()
+        except FileNotFoundError:
+            return 0
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+            return 1
+        file.unlink(missing_ok=True)
+        directory.rmdir()
         return 0
 
     def run(self, *args):
-        """Invoke functionality based on the number of arguments
-        """
-        try:
-            self.methods[len(args)](*args)
-        except IndexError:
-            return 1
-        return 0
+        if len(args) == 3 and args[:2] == ('--pipe-mode', '--'):
+            self.file_mode = False
+            return self.less_open(args[2])
+        methods = [self.less_setup, self.less_open, self.less_close]
+        if len(args) >= len(methods):
+            return 2
+        return methods[len(args)](*args)
 
 
 if __name__ == '__main__':
     try:
         sys.exit(PrePostProcessor(sys.argv[0]).run(*sys.argv[1:]))
+    except BrokenPipeError:
+        sys.exit(0)
+    except OSError as exc:
+        print(f'lesspipe: {exc}', file=sys.stderr)
+        sys.exit(1)
     except KeyboardInterrupt:
         sys.exit(130)
-
-
-# vi:ft=python:et:sts=4:sw=4

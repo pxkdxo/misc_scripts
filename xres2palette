@@ -1,104 +1,39 @@
 #!/usr/bin/env sh
-#
-# Generate a colon-separated color palette from an Xresources file
+# Generate a colon-separated color palette from an Xresources file.
 
-# Check dependencies
-for _ in 'sed' 'sort'
-do
-  if ! command -v "${_}" 1> /dev/null
-  then
-    printf 1>&2 '%s: %s: command not found\n' "${0##*/}" "${_}"
-    exit 1
-  fi
-done
-
-# Define a function to print helpful messages
-help()
-{
-  case "$#" in
-    0) sed q ;;
-    *) cat - ;;
-  esac
-} << @EOF
-${0##*/}: usage: ${0##*/} [-h] [FILE]
-    Generate a colon-separated color palette from an Xresources file.
-
-    Color definitions are read from FILE. If FILE is '-' or is not given,
-    definitions are read from standard input.
-
-    Colors are defined using a restricted form of the Xresources format:
-      [*][.]color<N>:#<RGB>
-    where N is a non-negative integer and RGB is a 24-bit hexadecimal value.
-
-    Each definition must be on a separate line.
-
-    The following are examples of valid definitions:
-      color0  : #2a2a2a
-      *color0 : #2A2A2A
-      *.color0: #2a2a2a
-
-    Also see appres(1), xrdb(1), X(7)
-@EOF
-
-# Parse options
-OPTIND=1
-while getopts ':hnr' 'opt'
-do
-  case "${opt}" in
-    'h')
-      help 1
-      exit 0
-      ;;
-    '?')
-      { printf '%s: -%s: invalid option\n' "${0##*/}" "${OPTARG}" 
-        help
-      } 1>&2
-      return 2
-      ;;
+usage() {
+  printf 'usage: %s [-h] [FILE]\n' "${0##*/}"
+}
+while getopts ':h' opt; do
+  case "$opt" in
+    h) usage; exit 0 ;;
+    *) usage >&2; exit 2 ;;
   esac
 done
 shift "$((OPTIND - 1))"
-
-# Check arguments
-if test "$#" -gt 1
-then
-  { printf '%s: too many arguments\n'
-    help
-  } 1>&2
-  exit 1
+if test "$#" -gt 1; then
+  usage >&2
+  exit 2
 fi
-if test "$#" -eq 0 || test "$1" = '-'
-then
-  set -- '/dev/stdin'
+
+parse_colors() {
+  awk '
+    /^[[:blank:]]*\*?\.?color[0-9]+[[:blank:]]*:[[:blank:]]*#[[:xdigit:]][[:xdigit:]][[:xdigit:]][[:xdigit:]][[:xdigit:]][[:xdigit:]][[:blank:]]*$/ {
+      sub(/^[[:blank:]]*\*?\.?color/, "")
+      split($0, parts, ":")
+      number = parts[1] + 0
+      gsub(/[[:blank:]]/, "", parts[2])
+      colors[number] = parts[2]
+    }
+    END {
+      for (i in colors) print i, colors[i]
+    }
+  '
+}
+if test "$#" -eq 0 || test "$1" = '-'; then
+  colors=$(parse_colors) || exit 1
 else
-  if ! test -e "$1"
-  then
-    printf 1>&2 '%s: %s: No such file or directory\n' "${0##*/}" "$1"
-    exit 1
-  fi
-  if test -d "$1"
-  then
-    printf 1>&2 '%s: %s: Is a directory\n' "${0##*/}" "$1"
-    exit 1
-  fi
-  if ! test -r "$1"
-  then
-    printf 1>&2 '%s: %s: Permission denied\n' "${0##*/}" "$1"
-    exit 1
-  fi
+  colors=$(parse_colors < "$1") || exit 1
 fi
-
-sort -V -- "$1" | sed -n '
-/^[[:blank:]]*\*\?\.\?color[[:digit:]]\{,2\}[[:blank:]]*:[[:blank:]]*#[[:xdigit:]]\{6\}[[:blank:]]*$/{
-s/[[:blank:]]*$/:/
-s/.*[[:blank:]]//
-H
-}
-${
-g
-s/\n\|:$//g
-p
-}
-'
-
-# vi:ft=sh:tw=0
+test -n "$colors" || exit 0
+printf '%s\n' "$colors" | sort -n | awk '{ print $2 }' | paste -sd ':' -

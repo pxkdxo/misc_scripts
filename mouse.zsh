@@ -205,8 +205,7 @@ if [[ -n $x_clipboard_tool && $ZSH_X_COPY_PASTING -gt 0 ]]; then
       r=$(xprop -root -notype 8s \$0 CUT_BUFFER0 2> /dev/null) || return 1
       r=${r#CUT_BUFFER0\"}
       r=${r%\"}
-      r=${r//\'\''/\\\'\''}
-      eval print -rn -- \$\'\''$r\'\'' | '$x_clipboard_tool' -i 2> /dev/null
+      print -n -- "$r" | '$x_clipboard_tool' -i 2> /dev/null
     }
     push-x-selection() {
       # puts the PRIMARY selection onto the CLIPBOARD
@@ -376,7 +375,7 @@ if [[ $TERM = *[xeEk]term* ||
 
     local match mbegin mend buf=
 
-    while read -k i && buf+=$i && [[ $buf != *\[([0-9]##)\;[0-9]##R ]]; do :; done
+    while (( ${#buf} < 256 )) && read -t 1 -k i && buf+=$i && [[ $buf != *\[([0-9]##)\;[0-9]##R ]]; do :; done
     # read response from terminal.
     # note that we may also get a mouse tracking btn-release event,
     # which would then be discarded.
@@ -495,15 +494,15 @@ if [[ $TERM = *[xeEk]term* ||
     
     # either xterm mouse tracking or bound xterm event
     # read the event from the terminal
-    read -k bt # mouse button, x, y reported after \e[M
+    read -t 1 -k bt || return # mouse button, x, y reported after \e[M
     bt=$((#bt & 0x47))
-    read -k mx
-    read -k my
+    read -t 1 -k mx || return
+    read -t 1 -k my || return
     if [[ $mx = $'\030' ]]; then
       # assume event is \E[M<btn>dired-button()(^X\EG<x><y>)
-      read -k mx
-      read -k mx
-      read -k my
+      read -t 1 -k mx || return
+      read -t 1 -k mx || return
+      read -t 1 -k my || return
       (( my = #my - 31 ))
       (( mx = #mx - 31 ))
     else
@@ -582,8 +581,8 @@ if [[ $TERM = *[xeEk]term* ||
 	if read -u$1 -k28 event; then
 	  local buttons x y
 	  (( buttons = ##$event[1] ))
-	  (( x = ##$event[9] + ##$event[10] << 8 ))
-	  (( y = ##$event[11] + ##$event[12] << 8 ))
+	  (( x = ##$event[9] + (##$event[10] << 8) ))
+	  (( y = ##$event[11] + (##$event[12] << 8) ))
 	  zle handle-mouse-event $(( (5 - (buttons & -buttons)) / 2 )) $x $y $last_status
 	  zle -R # redraw buffer
 	else
@@ -624,7 +623,7 @@ if [[ $TERM = *[xeEk]term* ||
       # Eterm sends \e[5Mxxxxx on drag events, be want to discard them
       discard-mouse-drag() {
         local junk
-        read -k5 junk
+        read -t 1 -k5 junk
       }
       zle -N discard-mouse-drag
       bindkey -M emacs '\e[5M' discard-mouse-drag

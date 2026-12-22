@@ -1,73 +1,118 @@
-#!/usr/bin/env sh
+#!/usr/bin/env python3
+"""Convert environment-file assignments into POSIX shell exports.
 
-#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#
-#############################################################################
-#
-# ~//~ Description ~//~
-#
-# Converts an environment file (e.g. /etc/environment) to a shell script.
-#
-#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#
-#############################################################################
-#
-# ~//~ Portability ~//~
-#
-# sed and sh are expected to be conforming implementations of the respective
-# utilities outlined in POSIX.1‐2008.
-#
-#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#
-#############################################################################
-#
-# ~//~ Explanation ~//~
-# 
-# * Under sh: define a function called b; the contents of the function body
-#   is irrelevant as long as the function is syntactically well-formed.
-#   Then (i.e. :), execute sed on the script.
-#
-# * Under sed: branch to the '()' label, then some well-formed input.
-#   Then an 'i' command, which has no effect because it's always skipped.
-#   Funally the '()' label followed by the useful part of the script.
-#
-#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#~#
-#############################################################################
-
-# Beginning of sh commands
-: "$@"
-
-# Define function b to exec sed
-b ()
-{
-i\
-f true; then exec sed -f "$0" "$@"; fi
-}
-
-# Call b with script args
-b "$@"
-
-############################################################################
-
-# Beginning of sed commands
-: ()
-
-# Output blank lines & comments
-/^[[:blank:]\]*\(#.*\)\?$/!{
-
-  # Prepend "export"
-  s/^/export /
-
-  # Get line continuations
-  : cont
-  /^[[:blank:]]*#/!{
-    /^\(.*[^\]\)\?\(\\\\\)*\\$/{
-      N
-      b cont
-    }
-  }
-}
-
-# Start next cycle at label '()'
-n
-b ()
+Accepts comments, blank lines, optional 'export', quoted values, and
+backslash-newline continuations. Unquoted and double-quoted $NAME and
+${NAME} references expand when the exports are sourced. Command,
+arithmetic, and other parameter substitutions are treated as literal text.
+"""
+import argparse
+import re
+import shlex
+import sys
 
 
-# vi:ft=sed:tw=78
+ASSIGNMENT = re.compile(r'^\s*(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)$')
+QUOTED_WORD = re.compile(r"""(?P<word>(?:'[^']*'|"(?:\\.|[^"\\])*"|\\.|[^'"\\\s#])+)\s*(?:#.*)?""")
+WORD_PART = re.compile(r"""'[^']*'|"(?:\\.|[^"\\])*"|(?:\\.|[^'"\\])+""")
+VALUE_TOKEN = re.compile(r'\\.|\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))')
+COMPLEX_SUBSTITUTION = re.compile(r'`|\$\(|\$\{(?![A-Za-z_][A-Za-z0-9_]*\})')
+
+
+def quote_expanding(value, escapes=None, expand=True):
+    literal = []
+    parts = []
+    start = 0
+    for match in VALUE_TOKEN.finditer(value):
+        literal.append(value[start:match.start()])
+        token = match[0]
+        if token.startswith('\\'):
+            literal.append(token[1] if escapes is None or token[1] in escapes else token)
+        elif expand:
+            parts.append(shlex.quote(''.join(literal)))
+            parts.append('"${' + (match[1] or match[2]) + '}"')
+            literal.clear()
+        else:
+            literal.append(token)
+        start = match.end()
+    literal.append(value[start:])
+    parts.append(shlex.quote(''.join(literal)))
+    return ''.join(parts)
+
+
+def quote_value(value):
+    if value[:1].isspace() and value.lstrip().startswith('#'):
+        return "''"
+    value = value.strip()
+    if not value.startswith(("'", '"')):
+        value = re.split(r'\s+#', value, maxsplit=1)[0].rstrip()
+        return quote_expanding(value, escapes='\\$', expand=not COMPLEX_SUBSTITUTION.search(value))
+    match = QUOTED_WORD.fullmatch(value)
+    if not match:
+        raise ValueError('invalid quoted value or unexpected text after quoted value')
+
+    word_parts = WORD_PART.findall(match['word'])
+    expand = not any(COMPLEX_SUBSTITUTION.search(part)
+                     for part in word_parts if not part.startswith("'"))
+    parts = []
+    for part in word_parts:
+        if part.startswith("'"):
+            parts.append(shlex.quote(part[1:-1]))
+        elif part.startswith('"'):
+            parts.append(quote_expanding(part[1:-1], escapes='\\$`"', expand=expand))
+        else:
+            parts.append(quote_expanding(part, expand=expand))
+    return ''.join(parts)
+
+
+def convert(stream):
+    pending = None
+    start = 1
+    output = []
+    for number, line in enumerate(stream, 1):
+        line = (pending or '') + line.rstrip('\n\r')
+        if pending is None:
+            start = number
+        if line.lstrip().startswith('#') or not line.strip():
+            output.append(line)
+            pending = None
+            continue
+        if (len(line) - len(line.rstrip('\\'))) % 2:
+            pending = line[:-1]
+            continue
+        pending = None
+        match = ASSIGNMENT.fullmatch(line)
+        if not match:
+            raise ValueError(f'line {start}: expected NAME=VALUE')
+        name, value = match.groups()
+        try:
+            output.append(f'export {name}={quote_value(value)}')
+        except ValueError as exc:
+            raise ValueError(f'line {start}: {exc}') from exc
+    if pending is not None:
+        raise ValueError(f'line {start}: unfinished continuation')
+    return output
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('files', nargs='*', default=['-'])
+    args = parser.parse_args()
+    output = []
+    for filename in args.files:
+        try:
+            if filename == '-':
+                output.extend(convert(sys.stdin))
+            else:
+                with open(filename, encoding='utf-8') as stream:
+                    output.extend(convert(stream))
+        except (OSError, UnicodeError, ValueError) as exc:
+            print(f'{parser.prog}: {filename}: {exc}', file=sys.stderr)
+            return 1
+    for line in output:
+        print(line)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

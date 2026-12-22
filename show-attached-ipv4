@@ -1,5 +1,13 @@
-#!/usr/bin/env bash
-#
-# Show all active IPv4 IP's on the current machine 
+#!/usr/bin/env sh
+# Show IPv4 addresses assigned to active interfaces.
 
-ip addr | grep -oP '(?<=\binet\s)\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}(?=/\d+)'
+if command -v ip >/dev/null 2>&1; then
+  addresses=$(ip -o -4 addr show up) || exit 1
+  printf '%s\n' "$addresses" | awk '$3 == "inet" { sub(/\/.*/, "", $4); print $4 }'
+elif command -v ifconfig >/dev/null 2>&1; then
+  addresses=$(ifconfig -u) || exit 1
+  printf '%s\n' "$addresses" | awk '$1 == "inet" { print $2 }'
+else
+  printf '%s: ip or ifconfig is required\n' "${0##*/}" >&2
+  exit 127
+fi

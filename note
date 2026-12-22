@@ -1,333 +1,113 @@
-#!/usr/bin/env bash
-#
-# create and display simple notes
-######################################
+#!/usr/bin/env python3
+"""Create, list, print, search and remove simple timestamped notes."""
+import argparse
+from datetime import datetime
+import os
+from pathlib import Path
+import shutil
+import sys
+import tempfile
 
 
-######################################
-# Print a message to standard output
-# Usage:
-#   msg [CONTEXT ...] MESSAGE
-# Globals:
-#   None
-# Arguments:
-#   CONTEXT: program(s), function(s), or value(s) to prepend
-#   MESSAGE: message to print
-# Return:
-#   exit status of the previous command
-######################################
-msg()
-{
-    # shellcheck disable=SC2064
-    trap "$(
-    printf "%s\nreturn $?" "$(
-    : "$(trap -p RETURN)"
-    printf '%s' "${_:-trap RETURN}"
-    )"
-    )" RETURN
-    if (( $# > 0 ))
-    then
-        if (( $# > 1 ))
-        then
-            printf '%s: ' "${@:1:($# - 1)}"
-        fi
-        printf '%s\n' "${!#}"
-    fi 1>&2
-}
+def list_notes(directory):
+    notes = []
+    if directory.is_dir():
+        for file in directory.iterdir():
+            if file.is_symlink() or not file.is_file():
+                continue
+            try:
+                timestamp = datetime.fromisoformat(file.name)
+            except ValueError:
+                continue
+            if timestamp.tzinfo is None and 'T' in file.name:
+                notes.append((timestamp, file))
+    return sorted(notes)
 
 
-######################################
-# Print a message to standard error
-# Usage:
-#   errmsg [CONTEXT ...] MESSAGE
-# Globals:
-#   None
-# Arguments:
-#   CONTEXT: program(s), function(s), or value(s) to prepend
-#   MESSAGE: message to print
-# Return:
-#   exit status of the previous command
-######################################
-errmsg()
-{
-    msg "$@" 1>&2
-}
+def new_note(directory):
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=directory, prefix='.note-', delete=False) as stream:
+            temporary = Path(stream.name)
+            shutil.copyfileobj(sys.stdin.buffer, stream)
+        # Linking publishes complete contents without overwriting a concurrent note.
+        while True:
+            destination = directory / datetime.now().isoformat(timespec='microseconds')
+            try:
+                os.link(temporary, destination)
+                break
+            except FileExistsError:
+                continue
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
-#######################################
-# Assign a value to a variable by reference
-# Usage:
-#   assign_by_ref NAME [VALUE]
-# Globals:
-#   BASH_REMATCH
-# Arguments:
-#   NAME: variable name
-#   VALUE: value to assign
-# Return:
-#   1 if given an invalid identifier or a bad array subscript,
-#   2 if given the wrong number of arguments,
-#   0 otherwise
-#######################################
-assign_by_ref()
-{
-  if (( $# < 2 ))
-  then
-    msg::err "${FUNCNAME[0]}" 'usage' "${FUNCNAME[0]} name value ..."
-    return 2
-  fi
-  if [[ $1 =~ ^([[:alpha:]_][[:alnum:]_]*)(\[(.*)])?$ ]]
-  then
-    if [[ -z ${BASH_REMATCH[2]} ]]
-    then
-      if (( $# > 2 ))
-      then
-        eval "$1"'=("${@:2}")'
-      else
-        eval "$1"'=$2'
-      fi
-    elif [[ ${!BASH_REMATCH[1]@a} == *A* ]]
-    then
-      if (( $# > 2 ))
-      then
-        eval "${BASH_REMATCH[1]}[${BASH_REMATCH[3]@Q}]"'=("${@:2}")'
-      else
-        eval "${BASH_REMATCH[1]}[${BASH_REMATCH[3]@Q}]"'=$2'
-      fi
-    elif (( $((BASH_REMATCH[3])), 1 )) 2>/dev/null
-    then
-      if (( $# > 2 ))
-      then
-        eval "${BASH_REMATCH[1]}[$((BASH_REMATCH[3]))]"'=("${@:2}")'
-      else
-        eval "${BASH_REMATCH[1]}[$((BASH_REMATCH[3]))]"'=$2'
-      fi
-    else
-      msg::err "${FUNCNAME[0]}" "${BASH_REMATCH[0]}" 'bad array subscript'
-    fi
-  else
-    msg::err "${FUNCNAME[0]}" "$1" 'not a valid identifier'
-  fi
-}
+def confirmed(prompt):
+    try:
+        return input(f'{prompt} [y/N] ').strip().lower() in ('y', 'yes')
+    except EOFError:
+        return False
 
 
-######################################
-# Assign options and arguments to an associative array by reference
-# Usage:
-#   getopts_by_ref NAME OPTSTRING [ARG ...]
-# Globals:
-#   OPTIND
-#   OPTARG
-# Arguments:
-#   NAME: an initialized associative array
-#   OPTSTRING: the option letters to be recognized
-#   ARG: argument(s) to parse
-# Return:
-#    2 if an invalid option is found or an option is missing an argument,
-#    1 if NAME is an invalid identifier,
-#    0 if option parsing succeeds,
-#    else non-zero
-######################################
-getopts_by_ref()
-{
-    local opt || return
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('command', help='clear, list, new, print, remove, search (or prefix)')
+    parser.add_argument('args', nargs='*', help='note number for remove, or search text')
+    args = parser.parse_args()
+    commands = ['clear', 'list', 'new', 'print', 'remove', 'search']
+    matches = [command for command in commands if command.startswith(args.command.lower())]
+    if len(matches) != 1:
+        parser.error('invalid command')
+    command = matches[0]
+    if command in ('remove', 'search') and not args.args:
+        parser.error(f'{command} requires an argument')
+    if command != 'search' and len(args.args) != (1 if command == 'remove' else 0):
+        parser.error(f'invalid arguments for {command}')
 
-    while getopts "$2" opt "${@:3}"
-    do
-        case "${opt}" in
-            \?) errmsg "${0##*/}" "-${OPTARG}" 'invalid option'
-                return 2
-                ;;
-            : ) errmsg "${0##*/}" "-${OPTARG}" 'option requires an argument'
-                return 2
-                ;;
-            * ) assign_by_ref "$1[${opt}]" "${OPTARG}"
-                ;;
-        esac
-    done
-}
-
-
-######################################
-# List notes
-# Usage:
-#   list
-# Globals:
-#   NOTE_TIME_FMT
-#   NOTES
-# Arguments:
-#   None
-# Return:
-#   1 if note(s) cannot be accessed
-#   else 0
-######################################
-note::list()
-{
-    local count="${#NOTES[@]}"
-
-    for _ in "${!NOTES[@]}"
-    do
-        printf '(%0'"${#count}"'d) %s\n' "$_" "$(
-        date -d "${NOTES[_]##*/}" "+${NOTE_TIME_FMT}"
-        )"
-    done
-}
+    default_directory = Path(os.environ.get('XDG_DATA_HOME') or Path.home() / '.local/share') / 'note'
+    directory = Path(os.environ.get('NOTE_DIR') or default_directory)
+    time_format = os.environ.get('NOTE_TIME_FMT') or '%a %_d %b %Y %_I:%M %p'
+    try:
+        if command == 'new':
+            new_note(directory)
+            return 0
+        if directory.exists() and not directory.is_dir():
+            raise NotADirectoryError(str(directory))
+        notes = list_notes(directory)
+        width = len(str(len(notes)))
+        if command == 'clear':
+            if notes and confirmed('Permanently erase all notes?'):
+                for _, file in notes:
+                    file.unlink()
+                print('Notes erased.')
+        elif command == 'remove':
+            try:
+                number = int(args.args[0])
+                if not 0 <= number < len(notes):
+                    raise ValueError
+            except ValueError:
+                parser.error('invalid note number')
+            if confirmed(f'Permanently erase note {number}?'):
+                notes[number][1].unlink()
+        else:
+            for index, (timestamp, file) in enumerate(notes):
+                contents = file.read_text(encoding='utf-8', errors='replace') if command != 'list' else ''
+                if command == 'search' and ' '.join(args.args).casefold() not in contents.casefold():
+                    continue
+                print(f'({index:0{width}d}) {timestamp.strftime(time_format)}')
+                if command != 'list':
+                    print(contents, end='' if contents.endswith('\n') else '\n')
+                    print()
+    except OSError as exc:
+        print(f'{parser.prog}: {exc}', file=sys.stderr)
+        return 1
+    return 0
 
 
-######################################
-# Create a note
-# Usage:
-#   new
-# Globals:
-#   NOTE_DIR
-#   NOTE_NAME_FMT
-# Arguments:
-#   None
-# Return:
-#   1 if note cannot be created
-#   else 0
-######################################
-note::new()
-{
-    local -
-    set -o noclobber
-
-    local temp && temp="$(mktemp --tmpdir "${0##*/}-XXX")" || return 1
-
-    trap -- "$(
-    : "$(trap -p RETURN)"
-    printf '%s\n' "${_:-trap RETURN}"
-    : "$(trap -p EXIT)"
-    printf '%s\n' "${_:-trap EXIT}"
-    )"$'\nrm -rf "${temp}"' RETURN
-    trap 'rm -rf "${temp}"' EXIT
-
-    cat 1>|"${temp}"
-
-    while ! cat "${temp}" 1>"${NOTE_DIR}/$(printf "%(${NOTE_NAME_FMT})T")"
-    do
-        if ! [[ -d ${NOTE_DIR} ]]
-        then
-            errmsg "${0##*/}" "${NOTE_DIR}" 'No such directory'
-            return 1
-        fi
-        if ! [[ -r ${NOTE_DIR} && -w ${NOTE_DIR} && -x ${NOTE_DIR} ]]
-        then
-            errmsg "${0##*/}" "${NOTE_DIR}" 'Permission denied'
-            return 1
-        fi
-    done 1>&2 2>/dev/null
-}
-
-
-######################################
-# Print notes
-# Usage:
-#   print
-# Globals:
-#   NOTES
-#   NOTE_TIME_FMT
-# Arguments:
-#   None
-# Return:
-#   1 if note(s) cannot be accessed
-#   else 0
-######################################
-note::print()
-{
-    local count="${#NOTES[@]}"
-
-    for _ in "${!NOTES[@]}"; do
-        printf '(%0'"${#count}"'d) %s\n%s\n%s' "$_" "$(
-        date -d "${NOTES[_]##*/}" "+${NOTE_TIME_FMT}"
-        )" "$(< "${NOTES[_]}")" "${NOTES[_ + 1]//?*/$'\n'}"
-    done
-}
-
-
-######################################
-# remove - remove a note
-#
-# usage: remove
-######################################
-note::remove()
-{
-    printf 'sorry, this is not implemented yet\n'
-}
-
-
-######################################
-# search - search for a note
-#
-# usage: search
-######################################
-note::search()
-{
-    printf 'sorry, this is not implemented yet\n'
-}
-
-
-######################################
-# usage - print a short usage synopsis
-#
-# usage: usage
-######################################
-note::help()
-{
-    printf 'usage: %s [(C)lear|(L)ist|(N)ew|(P)rint|(R)emove|(S)earch]\n' "${0##*/}"
-}
-
-
-######################################
-# wipe - delete all notes
-#
-# usage: remove
-######################################
-note::clear()
-{
-    local REPLY;
-
-    read -r -p "Permanently erase all notes? [Y/n] " REPLY
-
-    case "${REPLY^^}" in
-        Y*) rm -rf "${NOTES[@]}" && echo Notes erased.
-            ;;
-        * ) echo Aborting...
-            ;;
-    esac
-}
-
-
-NOTE_COMMANDS=( 'clear' 'list' 'new' 'print' 'remove' 'search' )
-
-NOTE_DIR="${NOTE_DIR:-${XDG_DATA_HOME:-${HOME}/.local/share}/note}"
-
-NOTE_NAME_FMT='%FT%T'
-
-NOTE_TIME_FMT="${NOTE_TIME_FMT:-%a %_d %b %Y %_I:%M %p}"
-
-if [[ -d ${NOTE_DIR} ]]
-then
-    shopt -s nullglob
-    NOTES=( "${NOTE_DIR}"/* )
-    shopt -u nullglob
-else
-    NOTES=( )
-    mkdir -m 0700 -p -- "${NOTE_DIR}" || exit
-fi
-
-if (( $# ))
-then
-    for _ in "${NOTE_COMMANDS[@]}"
-    do
-        if [[ $_ == "${1,,}"* ]]
-        then
-            note::"$_" "${@:2}"
-            exit
-        fi
-    done
-    errmsg "${0##*/}" "$1" 'invalid command'
-fi
-
-note::help 1>&2
-
-exit 2
+if __name__ == '__main__':
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)

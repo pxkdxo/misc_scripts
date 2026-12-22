@@ -1,43 +1,56 @@
 #!/usr/bin/env sh
-
-# A posix-friendly tee hack for emulating process substitution
-# usage: shtee [command ...]
+# Feed identical input to each shell command and print their output in order.
 
 if test -n "${DEBUG+_}"; then
   set "-${DEBUG_OPTS:-xv}"
 fi
+if test "$#" -eq 0; then
+  exec cat >/dev/null
+fi
 
-test "$#" -gt 0 || { tee >/dev/null ; exit 0 ; }
+datadir=$(mktemp -d "${TMPDIR:-/tmp}/shtee.XXXXXXXX") || exit 1
+pids=
+trap '
+  for pid in $pids; do
+    kill "$pid" 2>/dev/null
+  done
+  rm -rf -- "$datadir"
+' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
-unset -v datadir && unset -v id && unset -v id_fmt || exit 1
+count=$#
+index=0
+for cmd do
+  fifo=$datadir/$index.in
+  mkfifo -- "$fifo" || exit 1
+  (
+    exec < "$fifo"
+    # Drain this FIFO if the command closes its input early.
+    (cat || cat >/dev/null) | sh -c "$cmd" > "$datadir/$index.out"
+  ) &
+  pids="${pids:+$pids }$!"
+  set -- "$@" "$fifo"
+  index=$((index + 1))
+done
+shift "$count"
 
-trap 'rm -rf "${datadir}"; trap - INT;  kill -INT  "$$"' INT
-trap 'rm -rf "${datadir}"; trap - HUP;  kill -HUP  "$$"' HUP
-trap 'rm -rf "${datadir}"; trap - ABRT; kill -ABRT "$$"' ABRT
-trap 'rm -rf "${datadir}"; trap - PIPE; kill -PIPE "$$"' PIPE
-trap 'rm -rf "${datadir}"; trap - ALRM; kill -ALRM "$$"' ALRM
-trap 'rm -rf "${datadir}"; trap - TERM; kill -TERM "$$"' TERM 
-trap 'rm -rf "${datadir}"' EXIT
+exec 3<&0
+tee -- "$@" <&3 3<&- >/dev/null &
+pids="${pids:+$pids }$!"
+exec 3<&-
 
-datadir=$(mktemp -d --tmpdir "${0##*/}.XXXXXXXX") &&
-  mkfifo -- "${datadir}/-" ||
-  exit 1
-
-id=
-id_fmt=%0${##}d
-
-while test "$#" -gt 0; do
-  printf -- "${id_fmt}\n" "$(( ${id:-0} + 1 ))"
-  read -- id
-  if mkfifo -- "${datadir}/${id}-0"; then
-    (eval "$1") <"${datadir}/${id}-0" >"${datadir}/+${id}-1" &
-  fi
-  shift
-done <>"${datadir}/-" >&0
-
-tee -- "${datadir}"/*-0 >/dev/null
-wait
-
-cat "${datadir}"/*-1
-
-exit 0
+status=0
+while test -n "$pids"; do
+  pid=${pids%% *}
+  wait "$pid" || status=1
+  pids=${pids#"$pid"}
+  pids=${pids# }
+done
+index=0
+while test "$index" -lt "$count"; do
+  cat "$datadir/$index.out" || status=1
+  index=$((index + 1))
+done
+exit "$status"

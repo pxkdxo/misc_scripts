@@ -1,75 +1,69 @@
 #!/usr/bin/env sh
-#
-# home-user-bind-generator
-#
-# > Generates mount units upon boot, defining bind mounts from the contents
-#   of a user directory below /users into the equivalent location in /home.
-#
-# > Since /users and /home may not be mounted when this script runs,
-#   the directories considered will be those found in /etc/skel.
-#
-#
-# - TODO:
-# * Abstract to dynamically configurable users using a template generator
-
+# Generate systemd mount units for skeleton directories in /users/pat.
+# HOME_BIND_USER and HOME_BIND_SKEL override the user and skeleton directory.
+# systemd supplies the generator output directory as the first argument.
 
 set -u
 
-if ! exec 2>/dev/null; then
-  exit 1
+if test "$#" -lt 1; then
+  printf 'usage: %s generator-directory [early-directory late-directory]\n' "${0##*/}" >&2
+  exit 2
+fi
+if ! command -v systemd-escape >/dev/null 2>&1; then
+  printf '%s: systemd-escape is required\n' "${0##*/}" >&2
+  exit 127
 fi
 
-if ! unset path prefix target unit user; then
+user=${HOME_BIND_USER:-pat}
+skel=${HOME_BIND_SKEL:-/etc/skel}
+case "$user" in
+  ''|.|..|*[!a-zA-Z0-9_.-]*)
+    printf '%s: invalid HOME_BIND_USER\n' "${0##*/}" >&2
+    exit 2 ;;
+esac
+if test ! -d "$skel"; then
+  printf '%s: skeleton directory not found: %s\n' "${0##*/}" "$skel" >&2
   exit 1
 fi
-
-user='pat'
-
 target="$1/multi-user.target.wants"
+mkdir -p -- "$target" || exit 1
 
-prefix="$1/home-${user}"
-
-
-mkdir -p "${target}" || exit 1
-
-
-for path in /etc/skel/* /etc/skel/.* ; do
-  case "${path##*/}" in
+status=0
+for directory in "$skel"/* "$skel"/.*; do
+  name=${directory##*/}
+  case "$name" in
     .|..) continue ;;
   esac
-
-  if ! test -d "${path}"; then
-    continue
-  fi
-
-  if test -L "${path}"; then
-    continue
-  fi
-
-  path="${path##*/}"
-
-  unit="${prefix}-${path}.mount"
-
-
-  ln -sf "${unit}" "${target}"
-
-  cat << }}} >| "${unit}"
+  test -d "$directory" && test ! -L "$directory" || continue
+  # These names can be rendered literally in unit files. Skip names which
+  # would require additional systemd quoting or specifier escaping.
+  case "$name" in
+    *[!a-zA-Z0-9_.-]*)
+      printf '%s: unsupported skeleton directory: %s\n' "${0##*/}" "$name" >&2
+      status=1
+      continue ;;
+  esac
+  where="/home/$user/$name"
+  what="/users/$user/$name"
+  unit=$(systemd-escape --path --suffix=mount "$where") || exit 1
+  cat > "$1/$unit" <<EOF
 [Unit]
-RequiresMountsFor=/home
-RequiresMountsFor=/users
-ConditionPathIsDirectory=/home/${user}
-ConditionPathIsDirectory=/users/${user}/${path}
+RequiresMountsFor=/home /users
+ConditionPathIsDirectory=/home/$user
+ConditionPathIsDirectory=$what
 
 [Mount]
-What=/users/${user}/${path}
-Where=/home/${user}/${path}
+What=$what
+Where=$where
 Options=rbind,nofail
 Type=none
 
 [Install]
 WantedBy=multi-user.target
-}}}
-
+EOF
+  if test "$?" -ne 0; then
+    exit 1
+  fi
+  ln -sf "../$unit" "$target/$unit" || exit 1
 done
-
-exit 0
+exit "$status"

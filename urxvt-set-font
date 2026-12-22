@@ -1,44 +1,31 @@
 #!/usr/bin/env python3
-"""
-Set the font in rxvt-unicode at runtime...
-
-<Esc> ']50;' FONT-NAME <Bel>
-"""
-from argparse import ArgumentParser, REMAINDER
-from os.path import basename
-from sys import argv, stderr
-
-
-def parseargs():
-    """
-    Parse command arguments
-    """
-    parser = ArgumentParser(prog=basename(argv[0]), prefix_chars='-+')
-    parser.add_argument('-v', '--verbose', action='store_true')
-    parser.add_argument('-x', '--xft', action='store_const', const='xft',
-                        default='xft')
-    parser.add_argument('+x', '--no-xft', action='store_const', const='',
-                        default='xft', dest='xft')
-    parser.add_argument('font')
-    parser.add_argument('size', nargs='?', type=int, default=16)
-    parser.add_argument('style', nargs='?', default=None)
-    return parser.parse_args()
+"""Set the font in rxvt-unicode at runtime (OSC 50)."""
+from argparse import ArgumentParser
+import sys
 
 
 def main():
-    """
-    Run the program
-    """
-    args = parseargs()
-    font = []
+    parser = ArgumentParser(description=__doc__, prefix_chars='-+')
+    parser.add_argument('-v', '--verbose', action='store_true')
+    parser.add_argument('-x', '--xft', action='store_true', default=True)
+    parser.add_argument('+x', '--no-xft', action='store_false', dest='xft')
+    parser.add_argument('font')
+    parser.add_argument('size', nargs='?', type=int, default=16)
+    parser.add_argument('style', nargs='?')
+    args = parser.parse_args()
+    if args.size <= 0:
+        parser.error('font size must be positive')
+    if any(ord(char) < 32 or 127 <= ord(char) <= 159
+           for value in (args.font, args.style or '') for char in value):
+        parser.error('font and style must not contain control characters')
     if args.xft:
-        font.append(args.xft)
-    font.append(f'{args.font}-{args.size}')
+        font = f'xft:{args.font}-{args.size}'
+    else:
+        font = f'{args.font}-{args.size}'
     if args.style:
-        font.append(f'style={args.style}')
-    font = ":".join(font)
+        font += f':style={args.style}'
     if args.verbose:
-        print('Setting font to', font, file=stderr)
+        print('Setting font to', font, file=sys.stderr)
     print(f'\x1b]50;{font}\x07', end='')
 
 
